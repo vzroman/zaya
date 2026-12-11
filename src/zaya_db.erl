@@ -430,7 +430,7 @@ open( DB, Node )->
   rpc:call( Node, zaya_db_srv, open, [DB]).
 
 force_open( DB, Node )->
-  rpc:call( Node, zaya_db_srv, force_open, [DB]).
+  rpc:call( Node, zaya_db_srv, force_load, [DB]).
 
 close(DB)->
   ecall:call_all_wait( ?dbReadyNodes(DB), zaya_db_srv, close, [DB] ).

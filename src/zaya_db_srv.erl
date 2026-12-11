@@ -191,7 +191,7 @@ callback_mode() ->
 start_link( DB, Action )->
   gen_statem:start_link({local,DB},?MODULE, [DB, Action], []).
 
--record(data,{db, module, ref}).
+-record(data,{db, module, ref, load_lock}).
 init([DB, State])->
 
   process_flag(trap_exit,true),
@@ -273,7 +273,7 @@ handle_event(state_timeout, run, open, #data{db = DB} = Data) ->
       end
   end;
 
-handle_event(state_timeout, run, try_open, #data{db = DB, module = Module} = Data) ->
+handle_event(state_timeout, run, try_open, #data{db = DB, module = Module, load_lock = LoadLock} = Data) ->
 
   try
     Ref = Module:open( default_params(DB, ?dbNodeParams(DB,node())) ),
@@ -281,10 +281,11 @@ handle_event(state_timeout, run, try_open, #data{db = DB, module = Module} = Dat
   catch
     _:E->
       ?LOGERROR("~p database open error ~p",[DB,E]),
-      {next_state, open, Data, [ {state_timeout, 5000, run } ] }
+      unlock(LoadLock),
+      {next_state, open, Data#data{load_lock = ?undefined}, [ {state_timeout, 5000, run } ] }
   end;
 
-handle_event(state_timeout, run, rollback, #data{db = DB, module = Module, ref = Ref} = Data) ->
+handle_event(state_timeout, run, rollback, #data{db = DB, module = Module, ref = Ref, load_lock = LoadLock} = Data) ->
 
   try
     ok = zaya_transaction_log:rollback(
@@ -297,22 +298,30 @@ handle_event(state_timeout, run, rollback, #data{db = DB, module = Module, ref =
   catch
     _:E->
       ?LOGERROR("~p database rollback error ~p",[DB,E]),
-      { keep_state_and_data, [ {state_timeout, 5000, run } ] }
+      if
+        LoadLock =/= ?undefined->
+          catch Module:close( Ref ),
+          unlock(LoadLock),
+          {next_state, open, Data#data{ref = ?undefined, load_lock = ?undefined}, [ {state_timeout, 5000, run } ] };
+        true->
+          { keep_state_and_data, [ {state_timeout, 5000, run } ] }
+      end
   end;
 
-handle_event(state_timeout, run, register, #data{db = DB, ref = Ref} = Data) ->
+handle_event(state_timeout, run, register, #data{db = DB, ref = Ref, load_lock = LoadLock} = Data) ->
 
   case lock(DB, _IsShared=false, _Timeout = 30000) of
     {ok, LockRef}->
       try
         ok = zaya_schema_srv:open_db(DB, node(), Ref),
         {OKs, Errs} = ecall:call_all_wait( ?readyNodes -- [node()], zaya_schema_srv, open_db, [ DB, node(), Ref ] ),
-        ?LOGINFO("~p database registered at ~p nodes, errors at ~p nodes",[ DB, [N || {N,_} <- OKs], [N || {N,_} <- Errs] ]),
-
-        {next_state, ready, Data}
+        ?LOGINFO("~p database registered at ~p nodes, errors at ~p nodes",[ DB, [N || {N,_} <- OKs], [N || {N,_} <- Errs] ])
       after
         unlock(LockRef)
-      end;
+      end,
+      unlock(LoadLock),
+
+      {next_state, ready, Data#data{load_lock = ?undefined}};
     {error,LockError}->
       ?LOGINFO("~p database register lock error ~p, retry",[DB, LockError]),
       { keep_state_and_data, [ {state_timeout, 0, run } ] }
@@ -338,7 +347,13 @@ handle_event(state_timeout, run, {add_copy, InParams, ReplyTo}, #data{db = DB, m
             true -> ignore
           end,
           restore_backup( Backup ),
-          {stop, shutdown}
+          if
+            is_pid( ReplyTo )->
+              {stop, shutdown};
+            true->
+              check_sources( DB ),
+              {next_state, open, Data, [ {state_timeout, 5000, run } ] }
+          end
       end;
     {error, Error}->
       ?LOGERROR("~p prepare database backup error ~p",[DB,Error]),
@@ -346,7 +361,10 @@ handle_event(state_timeout, run, {add_copy, InParams, ReplyTo}, #data{db = DB, m
         is_pid( ReplyTo ) -> catch ReplyTo ! {error,self(),{backup_error,Error}};
         true -> ignore
       end,
-      {stop, shutdown}
+      if
+        is_pid( ReplyTo ) -> {stop, shutdown};
+        true -> {next_state, open, Data, [ {state_timeout, 5000, run } ] }
+      end
   end;
 
 %%---------------------------------------------------------------------------
@@ -396,12 +414,25 @@ handle_event(state_timeout, run, {register_copy,Params,ReplyTo}, #data{db = DB} 
 %%   RECOVER
 %%---------------------------------------------------------------------------
 handle_event(state_timeout, run, recover, #data{db = DB}=Data ) ->
-  case ?dbAvailableNodes(DB)--[node()] of
+  case find_sources( DB ) of
     []->
       case os:getenv("FORCE_START") of
         "true"->
-          ?LOGWARNING("~p database force open",[DB]),
-          {next_state, try_open, Data, [ {state_timeout, 0, run } ] };
+          case lock_load( DB ) of
+            {ok, LoadLock}->
+              case find_sources( DB ) of
+                []->
+                  ?LOGWARNING("~p database force open",[DB]),
+                  {next_state, try_open, Data#data{load_lock = LoadLock}, [ {state_timeout, 0, run } ] };
+                Nodes->
+                  unlock(LoadLock),
+                  ?LOGWARNING("~p database is available at ~p nodes, the local copy will be replaced",[DB, Nodes]),
+                  {next_state, recovery, Data, [ {state_timeout, 0, run } ] }
+              end;
+            {error,LockError}->
+              ?LOGINFO("~p database load lock error ~p, retry",[DB, LockError]),
+              { keep_state_and_data, [ {state_timeout, 1000, run } ] }
+          end;
         _->
           ?LOGERROR("~p database recover error: database is unavailable.\r\n"++
             "If you sure that the local copy is the latest you can try to load it with:\r\n"++
@@ -551,10 +582,42 @@ lock( DB, IsShared, Timeout, Nodes )->
       Error
   end.
 
+lock_load( DB )->
+  % The local elock:ready_nodes/1 follows the cluster with a delay, ask the connected nodes
+  {OKs, _Errs} = ecall:call_all_wait( nodes(), elock, ready_nodes, [?locks] ),
+  Nodes = [node() | [N || {N, ReadyNodes} <- OKs, lists:member(N, ReadyNodes)]],
+  elock:lock( ?locks, {load, DB}, Nodes, #{timeout => 5000}).
+
 unlock( ?undefined )->
   ok;
 unlock( LockRef )->
   elock:unlock( LockRef ).
+
+find_sources( DB )->
+  case ?dbAvailableNodes( DB ) -- [node()] of
+    []->
+      % The local schema can miss a copy opened before the handshake, ask the connected copy holders
+      case ask_sources( DB, ?dbAllNodes( DB ) ) of
+        []->
+          [];
+        Sources->
+          zaya_schema_srv:set_db_nodes( DB, Sources ),
+          Sources
+      end;
+    Sources->
+      Sources
+  end.
+
+check_sources( DB )->
+  % A source that went down before it was marked up here is not closed by its node down
+  Nodes = ?dbAvailableNodes( DB ) -- [node()],
+  [ zaya_schema_srv:close_db( DB, N ) || N <- Nodes -- ask_sources( DB, Nodes ) ],
+  ok.
+
+ask_sources( DB, Nodes )->
+  {OKs, _Errs} = ecall:call_all_wait( Nodes -- (Nodes -- nodes()), zaya_db, available_nodes, [DB] ),
+  % A node is trusted only about its own copy
+  [N || {N, Available} <- OKs, is_list(Available), lists:member(N, Available)].
 
 -record(backup, { original_dir, backup_dir }).
 prepare_backup( Dir ) when is_binary(Dir); is_list( Dir )->
